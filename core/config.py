@@ -60,7 +60,16 @@ class Config:
         self.day_start_hour          = ini.getint("processing", "day_start_hour",          fallback=4)
         self.day_end_hour            = ini.getint("processing", "day_end_hour",            fallback=23)
         self.discovery_interval_sec  = ini.getint("processing", "discovery_interval_sec",  fallback=300)
-        self.lookback_days           = ini.getint("processing", "lookback_days",           fallback=0)
+        self.lookback_days           = ini.getint("processing", "lookback_days",           fallback=1)
+        # Исходники за дни раньше «сегодня − N» удаляются, даже если день не
+        # завершён. Не меньше lookback_days, иначе автоподсчёт потеряет файлы.
+        retention = ini.getint("cleanup", "source_retention_days", fallback=2)
+        self.source_retention_days = max(retention, self.lookback_days)
+        # Ролик визуализации, который не удалось залить, живёт не дольше этого.
+        self.save_video_retention_hours = ini.getint(
+            "cleanup", "save_video_retention_hours", fallback=24)
+        self.cleanup_interval_sec = ini.getint(
+            "cleanup", "interval_sec", fallback=900)
         self.today_processing_start_hour = ini.getint("processing", "today_processing_start_hour",
                                                       fallback=20)
         self.timezone_offset_hours   = ini.getint("processing", "timezone_offset_hours",   fallback=3)

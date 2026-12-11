@@ -8,6 +8,7 @@
     3) запуск core/yolo_counter.py как subprocess (GPU-память освобождается)
     4) чтение результата
     5) если save_video — сжать + загрузить на сервер + удалить локально
+       (не залилось — файл остаётся, по сроку его удаляет VideoCleaner)
     6) колбэк job.on_success / job.on_error (источник решает, куда писать)
 """
 
@@ -69,12 +70,7 @@ class Worker:
         payload_path = os.path.join(self.cfg.tmp_dir, f"payload_{cam}_{ts_id}.json")
         result_path = os.path.join(self.cfg.tmp_dir, f"result_{cam}_{ts_id}.json")
 
-        save_video_path = None
-        if job.save_video and self.cfg.save_video_dir:
-            os.makedirs(self.cfg.save_video_dir, exist_ok=True)
-            save_video_path = os.path.join(
-                self.cfg.save_video_dir,
-                f"{cam}_{job.date_compact}_{job.chunk_start}_{job.chunk_end}.mp4")
+        save_video_path = self._save_video_path(job)
 
         payload = {
             "camera_name":     cam,
@@ -87,8 +83,12 @@ class Worker:
         with open(payload_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
 
-        in_count, out_count = self._run_counter(
-            job, payload_path, result_path, log)
+        try:
+            in_count, out_count = self._run_counter(
+                job, payload_path, result_path, log)
+        except Exception:
+            self._discard_save(job)
+            raise
 
         # 5) видео: сжать → загрузить → удалить
         if save_video_path and os.path.exists(save_video_path):
@@ -135,11 +135,29 @@ class Worker:
         log.info("✅ [%s] in=%d out=%d", job.label, in_count, out_count)
         return in_count, out_count
 
+    def _save_video_path(self, job: Job):
+        if not job.save_video or not self.cfg.save_video_dir:
+            return None
+        os.makedirs(self.cfg.save_video_dir, exist_ok=True)
+        return os.path.join(
+            self.cfg.save_video_dir,
+            f"{job.camera_name}_{job.date_compact}_{job.chunk_start}_{job.chunk_end}.mp4")
+
+    def _discard_save(self, job: Job):
+        """Недосчитанный ролик подсчёту не нужен — не оставляем его на диске."""
+        path = self._save_video_path(job)
+        if not path:
+            return
+        _silent_unlink(path)
+        _silent_unlink(path + ".tmp.mp4")
+
     def _handle_save_video(self, job: Job, save_video_path, log):
         log.info("🗜️  [%s] сжатие видео %s", job.label,
                  os.path.basename(save_video_path))
         if not transfer.compress_video(save_video_path):
-            log.warning("⚠️  [%s] не удалось сжать видео", job.label)
+            _silent_unlink(save_video_path)
+            log.warning("⚠️  [%s] не удалось сжать видео, локальное видео удалено",
+                        job.label)
             return
         log.info("📤 [%s] загрузка видео на сервер", job.label)
         if transfer.upload_result_video(self.cfg, save_video_path,
@@ -148,8 +166,10 @@ class Worker:
             _silent_unlink(save_video_path)
             log.info("🗑️  [%s] локальное видео удалено", job.label)
         else:
-            log.warning("⚠️  [%s] не удалось загрузить видео, оставляем локально",
-                        job.label)
+            log.warning(
+                "⚠️  [%s] не удалось загрузить видео, оставляем локально "
+                "не дольше %d ч",
+                job.label, self.cfg.save_video_retention_hours)
 
     @staticmethod
     def _success(job: Job, in_count, out_count, save_video_path):

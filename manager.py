@@ -23,12 +23,13 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timedelta, timezone
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from core.cleanup import VideoCleaner
 from core.config import Config
 from core.db import Database
 from core.logging_setup import setup_root_logger
@@ -57,15 +58,17 @@ class Manager:
         self.worker = Worker(cfg, self.tz)
 
         # Источники: queue первым (приоритет).
+        self.cleaner = VideoCleaner(cfg, self.results_store, self.queue_store, self.tz)
         self.queue_source = QueueSource(cfg, self.db, self.queue_store,
                                         self.counting_results_store, self.mailer,
-                                        self.tz, self.zones_db)
+                                        self.tz, self.zones_db, self.cleaner)
         self.auto_source = AutoSource(cfg, self.db, self.results_store, self.mailer,
-                                      self.tz, self.zones_db)
+                                      self.tz, self.zones_db, self.cleaner)
 
         self.executor = ThreadPoolExecutor(max_workers=cfg.max_workers)
         self.active: Dict[str, Future] = {}
         self.running = True
+        self._last_sweep = 0.0
 
         signal.signal(signal.SIGINT, self._stop)
         signal.signal(signal.SIGTERM, self._stop)
@@ -110,39 +113,60 @@ class Manager:
     def _tick(self):
         now_epoch = int(time.time())
         self._cleanup_finished()
+        self.auto_source.refresh_vehicles(time.time())
 
         available = self.cfg.max_workers - len(self.active)
-        if available <= 0:
-            return
+        if available > 0:
+            # 1) Приоритет — очередь запросов. Сразу hold, чтобы автоподсчёт
+            #    в этом же тике не стёр исходники, которые запрос ещё читает.
+            for job in self.queue_source.discover(now_epoch, available):
+                self._submit(job)
+                available -= 1
 
-        # 1) Приоритет — очередь запросов.
-        jobs: List[Job] = self.queue_source.discover(now_epoch, available)
-        available -= len(jobs)
+            # 2) Авто-задачи только если PM не занял все слоты И нет pending-запросов
+            #    (приоритет PM сохраняется без межпроцессной координации).
+            if available > 0 and not self.queue_store.has_pending():
+                for job in self.auto_source.discover(now_epoch, available):
+                    self._submit(job)
 
-        # 2) Авто-задачи только если PM не занял все слоты И нет pending-запросов
-        #    (приоритет PM сохраняется без межпроцессной координации).
-        if available > 0 and not self.queue_store.has_pending():
-            jobs += self.auto_source.discover(now_epoch, available)
-
-        for job in jobs:
-            self._submit(job)
+        self._maybe_sweep()
 
     def _submit(self, job: Job):
         if job.key in self.active:
             return
         logging.info("➕ [%s] взят в работу (source=%s, активно=%d/%d)",
                      job.label, job.source, len(self.active) + 1, self.cfg.max_workers)
-        fut = self.executor.submit(self.worker.process, job)
+        self.cleaner.hold(job.key, job.camera_name, job.date_str)
+        try:
+            fut = self.executor.submit(self.worker.process, job)
+        except Exception:
+            self.cleaner.release(job.key)
+            raise
         self.active[job.key] = fut
 
     def _cleanup_finished(self):
         done = [k for k, f in self.active.items() if f.done()]
         for k in done:
             fut = self.active.pop(k)
+            self.cleaner.release(k)
             try:
                 fut.result()
             except Exception as e:
                 logging.error("❌ %s: ошибка в потоке: %s", k, e)
+
+    def _maybe_sweep(self):
+        now = time.time()
+        if now - self._last_sweep < self.cfg.cleanup_interval_sec:
+            return
+        self._last_sweep = now
+        self.cleaner.set_auto_cameras(
+            [v.camera_name for v in self.auto_source.vehicles],
+            ready=self.auto_source.vehicles_ready,
+        )
+        try:
+            self.cleaner.sweep()
+        except Exception:
+            logging.exception("очистка видео")
 
 
 def main():

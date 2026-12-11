@@ -31,7 +31,7 @@ class QueueSource(TaskSource):
     name = SOURCE_QUEUE
 
     def __init__(self, cfg, db, queue_store, results_store, mailer, tz: timezone,
-                 zones_db):
+                 zones_db, cleaner=None):
         self.cfg = cfg
         self.db = db
         self.zones_db = zones_db
@@ -39,6 +39,7 @@ class QueueSource(TaskSource):
         self.results = results_store
         self.mailer = mailer
         self.tz = tz
+        self.cleaner = cleaner
 
     def discover(self, now_epoch: int, available_slots: int) -> List[Job]:
         jobs: List[Job] = []
@@ -107,6 +108,12 @@ class QueueSource(TaskSource):
             _clog.info("💾 результат сохранён: in=%d out=%d", in_c, out_c)
             self.queue.mark_done(_qid)
             self.mailer.schedule_queue(_cam, _ds, _qid)
+            if self.cleaner:
+                try:
+                    self.cleaner.try_delete_sources(
+                        _cam, _ds, exclude_key=f"queue:{_qid}")
+                except Exception:
+                    _clog.exception("не удалось удалить исходники %s/%s", _cam, _ds)
 
         def _on_error(exc, _qid=qjob.id):
             self.queue.mark_error(_qid, str(exc))

@@ -186,14 +186,17 @@ def discover_vehicles(db) -> List[VehicleInfo]:
 class AutoSource(TaskSource):
     name = SOURCE_AUTO
 
-    def __init__(self, cfg, db, results_store, mailer, tz: timezone, zones_db):
+    def __init__(self, cfg, db, results_store, mailer, tz: timezone, zones_db,
+                 cleaner=None):
         self.cfg = cfg
         self.db = db
         self.zones_db = zones_db
         self.results = results_store
         self.mailer = mailer
         self.tz = tz
+        self.cleaner = cleaner
         self.vehicles: List[VehicleInfo] = []
+        self.vehicles_ready = False
         self._last_discovery = 0.0
 
     def refresh_vehicles(self, now: float):
@@ -202,6 +205,7 @@ class AutoSource(TaskSource):
         try:
             self.vehicles = discover_vehicles(self.db)
             self.vehicles.sort(key=lambda v: v.priority, reverse=True)
+            self.vehicles_ready = True
             if self.vehicles:
                 logging.info("🔍 AutoCounting камеры (prio→): %s",
                              [(v.camera_name, v.priority) for v in self.vehicles])
@@ -306,6 +310,7 @@ class AutoSource(TaskSource):
                     self.results.mark_finished(date_str, cam)
                     clog.info("🏁 нет движения, день завершён")
                     self._on_day_finished(cam, date_str)
+                    self._drop_sources(cam, date_str)
                 return None
 
         last_end = self.results.get_last_processed_end(date_str, cam)
@@ -424,6 +429,17 @@ class AutoSource(TaskSource):
             self.cfg.camera_log_dir, cam, SOURCE_AUTO, date_str)
         clog.info("🏁 ДЕНЬ ЗАВЕРШЁН in=%d out=%d", ti, to)
         self._on_day_finished(cam, date_str)
+        self._drop_sources(cam, date_str)
+
+    def _drop_sources(self, cam, date_str):
+        """Исходники дня больше не нужны автоподсчёту. Очередь и чужая
+        активная задача файл ещё могут держать — это решает cleaner."""
+        if not self.cleaner:
+            return
+        try:
+            self.cleaner.try_delete_sources(cam, date_str)
+        except Exception:
+            logging.exception("не удалось удалить исходники %s/%s", cam, date_str)
 
     def _on_day_finished(self, cam, date_str):
         """Отчёт по машине — когда день завершён у всех её камер из self.vehicles.

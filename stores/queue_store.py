@@ -91,6 +91,14 @@ class QueueStore:
         )
         return bool(rows)
 
+    def list_inflight(self) -> List[QueueJob]:
+        """pending и processing — этим задачам ещё нужны скачанные исходники."""
+        rows = self._db.query(
+            "SELECT * FROM `AI_CountingQueue` "
+            "WHERE `status` IN ('pending','processing')"
+        )
+        return [QueueJob(r) for r in rows]
+
     def has_active_for(self, cams: List[str], ts_from: int, ts_to: int) -> bool:
         """Есть ли pending/processing по камерам с date_from в [ts_from, ts_to)."""
         if not cams:
