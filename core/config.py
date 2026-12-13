@@ -71,11 +71,12 @@ class Config:
         self.cleanup_interval_sec = ini.getint(
             "cleanup", "interval_sec", fallback=900)
         self.today_processing_start_hour = ini.getint("processing", "today_processing_start_hour",
-                                                      fallback=20)
+                                                      fallback=12)
         self.timezone_offset_hours   = ini.getint("processing", "timezone_offset_hours",   fallback=3)
         # Мин. GPS-пробег за день (км) для автоподсчёта без срабатывания акселерометра (0 = выкл.).
         self.min_daily_km            = ini.getfloat("processing", "min_daily_km",            fallback=50.0)
-        # Сохранять видео с визуализацией для автоматического подсчёта (нужен save_video_dir).
+        # Общий выключатель видео визуализации автоподсчёта (нужен save_video_dir).
+        # По камере решает SaveAutoVideo в AI_carsData type=5: 1 — сохранять, иначе нет.
         self.auto_save_video         = ini.getboolean("processing", "auto_save_video",       fallback=True)
 
         # ── mail (письма с результатами через SendLayer, очередь AI_ResultDeliveries) ──

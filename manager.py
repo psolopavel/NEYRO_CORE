@@ -126,7 +126,8 @@ class Manager:
             # 2) Авто-задачи только если PM не занял все слоты И нет pending-запросов
             #    (приоритет PM сохраняется без межпроцессной координации).
             if available > 0 and not self.queue_store.has_pending():
-                for job in self.auto_source.discover(now_epoch, available):
+                for job in self.auto_source.discover(
+                        now_epoch, available, set(self.active)):
                     self._submit(job)
 
         self._maybe_sweep()

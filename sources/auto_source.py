@@ -11,6 +11,7 @@
      (с пропуском длинных остановок ИЛИ по сработкам при countByAlarms).
   4. При type=8 вычесть время пребывания в зонах counting_ignoring (core/zones.py).
   5. Сформировать Job с колбэком сохранения чанка.
+     Видео визуализации — только при AI_carsData type=5 и SaveAutoVideo=1.
   6. Когда день завершён у всех камер машины — отчёт владельцу (mailer.ResultMailer).
 """
 
@@ -31,7 +32,8 @@ class VehicleInfo:
     def __init__(self, camera_name, imei, tracker_id, tracker_table, region,
                  model_size, person_quality, in_out_config, priority=0,
                  count_by_alarms=False, alarm_padding_left=10.0,
-                 alarm_padding_right=10.0, ignore_zones=False):
+                 alarm_padding_right=10.0, ignore_zones=False,
+                 save_auto_video=False):
         self.camera_name = camera_name
         self.imei = imei
         self.tracker_id = tracker_id
@@ -45,15 +47,27 @@ class VehicleInfo:
         self.alarm_padding_left = alarm_padding_left
         self.alarm_padding_right = alarm_padding_right
         self.ignore_zones = ignore_zones
+        self.save_auto_video = save_auto_video
 
     def __repr__(self):
         return f"Vehicle({self.camera_name}, imei={self.imei}, prio={self.priority})"
 
 
+def _save_auto_video_on(value) -> bool:
+    """SaveAutoVideo включён только при значении 1. Нет ключа, 0 и прочее — выкл."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return int(value) == 1
+    if isinstance(value, str):
+        return value.strip() == "1"
+    return False
+
+
 def discover_vehicles(db) -> List[VehicleInfo]:
     rows_ai = db.query(
         "SELECT `name`,`type`,`Squares` FROM `AI_carsData` "
-        "WHERE `type` IN (0,1,2,3,6,7,8)"
+        "WHERE `type` IN (0,1,2,3,5,6,7,8)"
     )
 
     auto_cameras: Dict[str, dict] = {}
@@ -63,6 +77,7 @@ def discover_vehicles(db) -> List[VehicleInfo]:
     model_sizes: Dict[str, str] = {}
     person_quals: Dict[str, str] = {}
     alarm_cfgs: Dict[str, dict] = {}
+    save_auto: Dict[str, bool] = {}
 
     for r in rows_ai:
         name, t, sq_raw = r["name"], r["type"], r["Squares"]
@@ -96,6 +111,10 @@ def discover_vehicles(db) -> List[VehicleInfo]:
         elif t == 2:
             if sq_raw:
                 person_quals[name] = str(sq_raw).strip()
+        elif t == 5:
+            parsed = parse_json(sq_raw)
+            if isinstance(parsed, dict):
+                save_auto[name] = _save_auto_video_on(parsed.get("SaveAutoVideo"))
         elif t == 6:
             parsed = parse_json(sq_raw)
             if isinstance(parsed, dict):
@@ -179,6 +198,7 @@ def discover_vehicles(db) -> List[VehicleInfo]:
             alarm_padding_left=float(alarm_cfg.get("padL", 10.0)),
             alarm_padding_right=float(alarm_cfg.get("padR", 10.0)),
             ignore_zones=cam_name in ignore_zones_cams,
+            save_auto_video=save_auto.get(cam_name, False),
         ))
     return vehicles
 
@@ -207,28 +227,40 @@ class AutoSource(TaskSource):
             self.vehicles.sort(key=lambda v: v.priority, reverse=True)
             self.vehicles_ready = True
             if self.vehicles:
-                logging.info("🔍 AutoCounting камеры (prio→): %s",
-                             [(v.camera_name, v.priority) for v in self.vehicles])
+                logging.info("🔍 AutoCounting камеры (prio, SaveAutoVideo→): %s",
+                             [(v.camera_name, v.priority, int(v.save_auto_video))
+                              for v in self.vehicles])
         except Exception:
             logging.exception("Ошибка discovery камер")
         self._last_discovery = now
 
-    def discover(self, now_epoch: int, available_slots: int) -> List[Job]:
+    def discover(self, now_epoch: int, available_slots: int, active_keys=None) -> List[Job]:
         import time as _time
         self.refresh_vehicles(_time.time())
 
         now_dt = datetime.now(self.tz)
         today_str = now_dt.strftime("%Y-%m-%d")
         allow_today = now_dt.hour >= self.cfg.today_processing_start_hour
+        active_keys = active_keys or set()
 
         jobs: List[Job] = []
         for vehicle in self.vehicles:
             if len(jobs) >= available_slots:
                 break
+            # Камера уже в пуле на этот авто-день. Повтор той же задачи
+            # менеджер всё равно отбросит, но слот к тому моменту уже занят
+            # в available_slots — из-за этого днём простаивали воркеры.
+            if self._camera_already_active(vehicle.camera_name, active_keys):
+                continue
             job = self._try_build_job(vehicle, now_epoch, today_str, allow_today)
-            if job:
+            if job and job.key not in active_keys:
                 jobs.append(job)
         return jobs
+
+    @staticmethod
+    def _camera_already_active(camera_name: str, active_keys) -> bool:
+        prefix = f"auto:{camera_name}:"
+        return any(key.startswith(prefix) for key in active_keys)
 
     def _try_build_job(self, vehicle, now_epoch, today_str, allow_today):
         cam = vehicle.camera_name
@@ -407,9 +439,17 @@ class AutoSource(TaskSource):
                         _cs=process_from, _ce=effective_end, _past=is_past_day):
             self.results.save_chunk(_ds, _cam, _cs, _ce, in_c, out_c)
 
-        # Авто-задачи сохраняют видео с визуализацией, если включён auto_save_video
-        # и задан каталог save_video_dir.
-        save_video = self.cfg.auto_save_video and bool(self.cfg.save_video_dir)
+        # Видео визуализации — только при SaveAutoVideo=1 в AI_carsData type=5.
+        # Нет строки type=5, нет ключа или значение не 1 — не сохраняем и не грузим.
+        # auto_save_video и save_video_dir остаются общим выключателем.
+        save_video = (vehicle.save_auto_video and self.cfg.auto_save_video
+                      and bool(self.cfg.save_video_dir))
+        if save_video:
+            clog.info("🎬 видео подсчёта будет сохранено и выгружено")
+        elif vehicle.save_auto_video:
+            clog.warning(
+                "🎬 SaveAutoVideo=1, но видео не сохранится: "
+                "выключен auto_save_video или не задан save_video_dir")
 
         return Job(
             source=SOURCE_AUTO, camera_name=cam, date_str=date_str,
